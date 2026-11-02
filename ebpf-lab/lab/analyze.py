@@ -32,6 +32,18 @@ def summary(values: list[float]) -> str:
     return f"{mean:.2f} ± {sd:.2f} (95%CI ±{ci:.2f}, n={n})"
 
 
+def wilson(k: int, n: int) -> str:
+    """비율 k/n과 Wilson 95% 신뢰구간 (표본이 작거나 비율이 0·1에 가까울 때도 쓸 수 있다)."""
+    if n == 0:
+        return "n=0"
+    z = 1.96
+    p = k / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return f"{k}/{n} ({p:.0%}, 95%CI {max(0, center - half):.0%}–{min(1, center + half):.0%})"
+
+
 def load(paths: list[str]) -> dict[str, list[dict]]:
     by_exp: dict[str, list[dict]] = defaultdict(list)
     for path in paths:
@@ -50,8 +62,10 @@ def errors(rows: list[dict]) -> None:
         if num(r.get("cg_pids_peak")) is not None and num(r.get("user_task_peak")) is not None
         and num(r["cg_pids_peak"]) < num(r["user_task_peak"])
     )
+    incomplete = sum(1 for r in rows if r.get("result_lines") not in (None, "", "6"))
     print(f"- 실행 수 {len(rows)}, 하네스 오류 {harness}, 측정기 통신 오류 {tracker}, "
-          f"eBPF 오류 플래그 {flags}, `pids_peak < user_task_peak` 위반 {violations}")
+          f"eBPF 오류 플래그 {flags}, `pids_peak < user_task_peak` 위반 {violations}, "
+          f"cgroup 결과 누락 {incomplete}")
 
 
 METHODS = [("wall_container_ms", "컨테이너 단위"), ("wall_gate_ms", "Gate 기준(legacy)"),
@@ -91,8 +105,10 @@ def e1(rows: list[dict]) -> None:
                 wrong[label] += sum(1 for v in vals if (v > 1000) != truth)
                 total[label] += len(vals)
         print(f"| {target} | {'초과' if truth else '정상'} | " + " | ".join(cells) + " |")
-    print("\n오판정률(목표 1000ms 제외): " + ", ".join(
-        f"{label} {wrong[label]}/{total[label]}" for _, label in METHODS if total[label]))
+    print("\n오판정률(목표 1000ms 제외):")
+    for _, label in METHODS:
+        if total[label]:
+            print(f"- {label}: {wilson(wrong[label], total[label])}")
 
 
 def e2(rows: list[dict]) -> None:
@@ -130,7 +146,7 @@ def e3(rows: list[dict]) -> None:
         for key, extra in keys:
             vals = [num(r.get(key)) for r in rs if num(r.get(key)) is not None]
             hit = sum(1 for v in vals if v >= n + extra)
-            cells.append(f"{hit}/{len(vals)}")
+            cells.append(wilson(hit, len(vals)))
         print(f"| {workload} | {hold} | " + " | ".join(cells) + " |")
 
 
@@ -188,9 +204,77 @@ def e6(rows: list[dict]) -> None:
         print(f"| {hold} | {cells[0]} | {cells[1]} | {' / '.join(hits)} |")
 
 
+def e5b(rows: list[dict]) -> None:
+    print("\n## E5b 오버헤드 (교차 배치, 같은 블록 안 쌍대 비교, detached 대비 %)\n")
+    print("양수면 측정기 때문에 느려졌다는 뜻이다. '느려진 블록'은 detached보다 시간이 긴 블록 수다.\n")
+    cell = defaultdict(list)
+    for r in rows:
+        value = num(r.get("wall_self_ms"))
+        if r.get("harness_error") or value is None:
+            continue
+        cell[(r["workload"], int(r["concurrency"]), r["block"], r["mode"])].append(value)
+    keys = sorted({(w, c) for (w, c, _, _) in cell})
+    print("| 워크로드 | 동시 실행 | detached 평균(ms) | registered | unregistered | 느려진 블록(reg / unreg) |")
+    print("|---|---|---|---|---|---|")
+    for workload, conc in keys:
+        blocks = sorted({b for (w, c, b, _) in cell if (w, c) == (workload, conc)})
+        det_vals, reg, unreg = [], [], []
+        for b in blocks:
+            try:
+                det = statistics.fmean(cell[(workload, conc, b, "detached")])
+                r_ = statistics.fmean(cell[(workload, conc, b, "registered")])
+                u_ = statistics.fmean(cell[(workload, conc, b, "unregistered")])
+            except (statistics.StatisticsError, KeyError):
+                continue
+            det_vals.append(det)
+            reg.append((r_ / det - 1) * 100)
+            unreg.append((u_ / det - 1) * 100)
+        slower_r = sum(1 for x in reg if x > 0)
+        slower_u = sum(1 for x in unreg if x > 0)
+        print(f"| {workload} | {conc} | {statistics.fmean(det_vals):.1f} | {summary(reg)} | "
+              f"{summary(unreg)} | {slower_r}/{len(reg)} / {slower_u}/{len(unreg)} |")
+
+
+def e7(rows: list[dict]) -> None:
+    print("\n## E7 실서비스 조건(strace PID 1) 비교\n")
+    groups = defaultdict(list)
+    for r in rows:
+        if not r.get("harness_error"):
+            groups[(r["case"], r["tracer"])].append(r)
+    print("### 실행 시간 (측정값 − 목표, ms)\n")
+    print("| 사례 | tracer | " + " | ".join(m[1] for m in METHODS) + " | 1000ms 초과 판정 |")
+    print("|---|---|" + "---|" * len(METHODS) + "---|")
+    for (case, tracer), rs in sorted(groups.items()):
+        if not rs[0].get("target_ms"):
+            continue
+        target = int(rs[0]["target_ms"])
+        cells = [summary([num(r.get(k)) - target for r in rs if num(r.get(k)) is not None])
+                 for k, _ in METHODS]
+        verdict = ""
+        if rs[0].get("limit_ms"):
+            verdict = " / ".join(
+                f"{label} {sum(1 for r in rs if (num(r.get(k)) or 0) > 1000)}/{len(rs)}"
+                for k, label in METHODS)
+        print(f"| {case} | {tracer} | " + " | ".join(cells) + f" | {verdict} |")
+    print("\n### Task 수 (서로 다른 값과 최빈값 비율)\n")
+    print("| 사례 | tracer | 기대 user | cg_pids_peak | poll_pids_100ms | user_task_peak |")
+    print("|---|---|---|---|---|---|")
+    for (case, tracer), rs in sorted(groups.items()):
+        if not rs[0].get("expected_user_tasks"):
+            continue
+        cells = []
+        for key in ("cg_pids_peak", "poll_pids_100ms", "user_task_peak"):
+            vals = [int(num(r[key])) for r in rs if num(r.get(key)) is not None]
+            counts = Counter(vals)
+            share = counts.most_common(1)[0][1] / len(vals) if vals else 0
+            cells.append(f"{sorted(counts)} ({share:.0%})")
+        print(f"| {case} | {tracer} | {rs[0]['expected_user_tasks']} | " + " | ".join(cells) + " |")
+
+
 def main() -> None:
     by_exp = load(sys.argv[1:])
-    handlers = {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5": e5, "e6": e6}
+    handlers = {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5": e5, "e5b": e5b, "e6": e6,
+                "e7": e7}
     for exp, rows in sorted(by_exp.items()):
         print(f"\n# {exp}")
         errors(rows)

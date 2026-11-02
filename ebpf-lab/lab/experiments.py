@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import random
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -213,18 +215,130 @@ def e6(reps: int) -> list[dict]:
     return run_trials("e6", trials)
 
 
+# ---------------------------------------------------------------- E5b 오버헤드 (교차 배치)
+
+TRACKER_UNIT = "codeguard-task-tracker"
+
+
+def _systemctl(action: str) -> None:
+    command = ["systemctl", action, TRACKER_UNIT]
+    if os.geteuid() != 0:
+        command = ["sudo", "-n", *command]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+
+
+def set_tracker(active: bool) -> None:
+    """측정기 서비스를 켜거나 끄고, 실제로 그 상태가 될 때까지 기다린다."""
+    _systemctl("start" if active else "stop")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if active:
+            try:
+                TrackerClient().health()
+                return
+            except Exception:
+                pass
+        else:
+            state = subprocess.run(["systemctl", "is-active", TRACKER_UNIT],
+                                   capture_output=True, text=True).stdout.strip()
+            if state != "active" and not Path("/run/codeguard/task-tracker.sock").exists():
+                return
+        time.sleep(0.1)
+    raise RuntimeError(f"tracker did not become {'active' if active else 'inactive'}")
+
+
+def e5b(reps: int) -> list[dict]:
+    """세 모드를 같은 시간대에 번갈아 실행하는 교차 배치(interleaved) 설계.
+
+    한 '블록' 안에서 detached / unregistered / registered 순서를 무작위로 정해 차례로 실행한다.
+    같은 블록 안의 값끼리 비교(쌍대 비교)하면 시간에 따른 가상머신 상태 변화가 상쇄된다.
+    """
+    workloads = [("forkloop", ["2000"]), ("threadloop", ["5000"]), ("execloop", ["1000"])]
+    modes = ["detached", "unregistered", "registered"]
+    rows = []
+    block = 0
+    try:
+        for concurrency in (1, 2, 4):
+            for rep in range(reps):
+                block += 1
+                order = modes[:]
+                random.shuffle(order)
+                for position, mode in enumerate(order):
+                    set_tracker(mode != "detached")
+                    use_tracker = mode == "registered"
+                    # 서비스 전환 직후 상태를 안정시키는 예열 1회 (기록하지 않음)
+                    try:
+                        run_once(RunConfig("forkloop", ["200"], use_tracker=use_tracker))
+                    except Exception:
+                        pass
+                    wl_order = workloads[:]
+                    random.shuffle(wl_order)
+                    for workload, args in wl_order:
+                        cfg = RunConfig(workload, args, use_tracker=use_tracker)
+
+                        def go(_):
+                            client = docker.from_env()
+                            try:
+                                return run_once(cfg, client)
+                            except Exception as exc:
+                                return {"harness_error": repr(exc)}
+                            finally:
+                                client.close()
+
+                        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                            batch = list(pool.map(go, range(concurrency)))
+                        for slot, row in enumerate(batch):
+                            rows.append({"experiment": "e5b", "mode": mode,
+                                         "concurrency": concurrency, "block": block,
+                                         "mode_position": position, "rep": rep, "slot": slot,
+                                         **row})
+                print(f"\r[e5b] 동시 {concurrency}개, 블록 {rep + 1}/{reps}", end="", flush=True)
+    finally:
+        set_tracker(True)  # 중간에 멈춰도 측정기는 다시 켜 둔다
+    return rows
+
+
+# ---------------------------------------------------------------- E7 실서비스 조건(strace)
+
+E7_CASES = {
+    # 실행 시간 정확도·경계 판정
+    "busy100": ("busy", ["100"], {"target_ms": 100}),
+    "busy950": ("busy", ["950"], {"target_ms": 950, "limit_ms": 1000}),
+    "busy1050": ("busy", ["1050"], {"target_ms": 1050, "limit_ms": 1000}),
+    "sleeper100": ("sleeper", ["100"], {"target_ms": 100}),
+    # Task 수 범위·일관성
+    "single": ("sleeper", ["200"], {"expected_user_tasks": 1}),
+    "threads3": ("threads", ["3", "200000", "0"], {"expected_user_tasks": 4}),
+    "forks31": ("forks", ["31", "200000", "0"], {"expected_user_tasks": 32}),
+}
+
+
+def e7(reps: int) -> list[dict]:
+    """strace 없음(하네스 기본) vs strace PID 1(CodeGuard 실서비스 조건)을 섞어서 실행한다."""
+    trials = []
+    for case, (workload, args, meta) in E7_CASES.items():
+        for tracer in ("none", "strace"):
+            for rep in range(reps):
+                trials.append(({"case": case, "rep": rep, **meta},
+                               RunConfig(workload, args, tracer=tracer, pids_poll_ms=(100,))))
+    return run_trials("e7", trials)
+
+
 # ---------------------------------------------------------------- 실행
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="eBPF 측정 실험")
-    parser.add_argument("experiment", choices=["smoke", "e1", "e2", "e3", "e4", "e5", "e6"])
+    parser.add_argument("experiment",
+                        choices=["smoke", "smoke-strace", "e1", "e2", "e3", "e4", "e5", "e5b",
+                                 "e6", "e7"])
     parser.add_argument("--reps", type=int, default=30)
     parser.add_argument("--mode", choices=["registered", "unregistered", "detached"],
                         default="registered", help="E5 전용")
     args = parser.parse_args()
 
-    if args.experiment == "smoke":
-        row = run_once(RunConfig("sleeper", ["200"], pids_poll_ms=(100,)))
+    if args.experiment in ("smoke", "smoke-strace"):
+        tracer = "strace" if args.experiment == "smoke-strace" else "none"
+        row = run_once(RunConfig("sleeper", ["200"], pids_poll_ms=(100,), tracer=tracer))
         for key, value in row.items():
             print(f"{key:28s} {value}")
         return
@@ -232,7 +346,8 @@ def main() -> None:
     if args.experiment != "e5" or args.mode != "detached":
         TrackerClient().health()  # 측정기가 안 켜져 있으면 여기서 바로 실패한다
 
-    func = {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e6": e6}.get(args.experiment)
+    func = {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5b": e5b, "e6": e6,
+            "e7": e7}.get(args.experiment)
     rows = e5(args.reps, args.mode) if args.experiment == "e5" else func(args.reps)
     name = f"e5_{args.mode}" if args.experiment == "e5" else args.experiment
     save(name, rows)

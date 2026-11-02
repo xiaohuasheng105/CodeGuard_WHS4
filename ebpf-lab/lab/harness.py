@@ -38,6 +38,23 @@ from tracker_client import TrackerClient, TrackerError, cgroup_id_of, cgroup_pat
 IMAGE = os.environ.get("LAB_IMAGE", "codeguard-lab:dev")
 GATE_ROOT = Path(os.environ.get("LAB_GATE_ROOT", "/tmp/codeguard-lab"))
 
+# ---- CodeGuard 실서비스 조건 (runner/pipeline/execution.py, security/filesystem_trace.py) ----
+# 실서비스는 strace를 컨테이너 PID 1로 두고, root로 시작해 -u codeguard로 사용자 권한을 낮추며,
+# 파일 변경 관련 시스템 호출을 추적한다. tracer="strace"일 때 같은 조건을 재현한다.
+_OPEN_CALLS = ["open", "openat", "openat2"]
+_RAW_WRITE = "write,writev,pwrite64,pwritev,pwritev2"
+_MUTATION = sorted({
+    "creat", "unlink", "unlinkat", "rename", "renameat", "renameat2",
+    "mkdir", "mkdirat", "rmdir", "link", "linkat", "symlink", "symlinkat",
+    "truncate", "ftruncate", "mknod", "mknodat", *_RAW_WRITE.split(","), "fallocate",
+    "chmod", "fchmod", "fchmodat", "fchmodat2", "chown", "fchown", "lchown", "fchownat",
+    "utime", "utimes", "futimesat", "utimensat", "setxattr", "lsetxattr", "fsetxattr",
+    "removexattr", "lremovexattr", "fremovexattr",
+})
+STRACE_SYSCALLS = ",".join(["execve", "seccomp", "prctl", "io_uring_setup", "clone", "clone3",
+                            "ioctl", *_OPEN_CALLS, *_MUTATION])
+TRACER_CAP_ADD = ["SYS_PTRACE", "SETUID", "SETGID"]
+
 
 @dataclass
 class RunConfig:
@@ -51,6 +68,7 @@ class RunConfig:
     mem_poll_ms: tuple[int, ...] = ()
     gate_delay_ms: int = 0            # 시작 파일 생성 전 일부러 기다리는 시간 (준비 지연 모의)
     timeout_s: float = 60.0
+    tracer: str = "none"              # "strace"면 CodeGuard 실서비스처럼 strace를 PID 1로 둔다
 
 
 class _Poller(threading.Thread):
@@ -80,19 +98,40 @@ class _Poller(threading.Thread):
                 self.stop_event.wait(delay / 1e9)
 
 
-def _find_root_tid(pid1: int, timeout_s: float = 3.0) -> int:
-    """lab-init(PID 1)이 fork한, 시작 파일을 기다리는 자식의 호스트 TID를 찾는다."""
+def _find_root_tid(pid1: int, depth: int = 1, timeout_s: float = 3.0) -> int:
+    """시작 파일을 기다리는 Root Task의 호스트 TID를 찾는다.
+
+    depth=1: PID 1(lab-init)의 자식
+    depth=2: PID 1(strace) → lab-init → 그 자식
+    """
     deadline = time.monotonic() + timeout_s
-    children_file = Path(f"/proc/{pid1}/task/{pid1}/children")
     while time.monotonic() < deadline:
+        current = pid1
         try:
-            children = children_file.read_text().split()
-            if children:
-                return int(children[0])
-        except OSError:
-            pass
-        time.sleep(0.001)
+            for _ in range(depth):
+                children = Path(f"/proc/{current}/task/{current}/children").read_text().split()
+                if not children:
+                    raise LookupError
+                current = int(children[0])
+            return current
+        except (OSError, LookupError, ValueError):
+            time.sleep(0.001)
     raise RuntimeError("waiting root task was not found")
+
+
+def _container_command(cfg: RunConfig) -> tuple[list[str], dict]:
+    program = ["/lab/lab-init", "--", f"/lab/bin/{cfg.workload}", *cfg.args]
+    if cfg.tracer == "none":
+        return program, {"user": "10001:10001", "cap_drop": ["ALL"]}
+    if cfg.tracer == "strace":
+        script = (
+            "ulimit -f 2048; exec strace -f -q -yy -s 4096 -u codeguard "
+            f"-o /gate/trace.log -e trace={STRACE_SYSCALLS} -e raw={_RAW_WRITE} "
+            + " ".join(program)
+        )
+        return ["sh", "-c", script], {"user": "0:0", "cap_drop": ["ALL"],
+                                      "cap_add": TRACER_CAP_ADD}
+    raise ValueError(f"unknown tracer: {cfg.tracer}")
 
 
 def _parse_key_values(text: str, sep: str) -> dict[str, str]:
@@ -118,20 +157,21 @@ def run_once(cfg: RunConfig, client: docker.DockerClient | None = None,
         "run_id": str(run_id), "workload": cfg.workload, "args": " ".join(cfg.args),
         "pids_limit": cfg.pids_limit, "memory_mb": cfg.memory_mb, "cpus": cfg.cpus,
         "use_tracker": cfg.use_tracker, "gate_delay_ms": cfg.gate_delay_ms,
+        "tracer": cfg.tracer,
     }
     pollers: dict[str, _Poller] = {}
     container = None
     try:
+        command, identity = _container_command(cfg)
         container = client.containers.create(
             IMAGE,
-            command=["/lab/lab-init", "--", f"/lab/bin/{cfg.workload}", *cfg.args],
-            user="10001:10001",
+            command=command,
+            **identity,
             mem_limit=f"{cfg.memory_mb}m",
             memswap_limit=f"{cfg.memory_mb}m",
             pids_limit=cfg.pids_limit,
             nano_cpus=int(cfg.cpus * 1_000_000_000),
             network_disabled=True,
-            cap_drop=["ALL"],
             security_opt=["no-new-privileges"],
             volumes={str(gate): {"bind": "/gate", "mode": "rw"}},
             detach=True,
@@ -140,7 +180,7 @@ def run_once(cfg: RunConfig, client: docker.DockerClient | None = None,
         container.start()
         container.reload()
         pid1 = int(container.attrs["State"]["Pid"])
-        root_tid = _find_root_tid(pid1)
+        root_tid = _find_root_tid(pid1, depth=2 if cfg.tracer == "strace" else 1)
         cg_path = cgroup_path_of(root_tid)
         row["root_tid"] = root_tid
 

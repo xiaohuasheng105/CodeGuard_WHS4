@@ -93,3 +93,13 @@ sudo systemctl start codeguard-task-tracker
 - 측정기 소켓(`/run/codeguard/task-tracker.sock`)은 `codeguard` 그룹만 쓸 수 있다. `groups`에 `codeguard`와 `docker`가 있어야 한다.
 - 실험 중에는 다른 프로그램을 꺼 두고, Windows 전원 모드를 "최고 성능"으로 둔다.
 - 컨테이너 안과 호스트, eBPF가 모두 `CLOCK_MONOTONIC`을 쓰므로 시각을 직접 빼서 비교할 수 있다.
+
+## 보강 실험 (10/24 추가)
+
+| 실험 | 목적 | 실행 |
+|---|---|---|
+| E5b | 측정기 비용을 교차 배치로 다시 잰다. 한 블록 안에서 detached·unregistered·registered를 무작위 순서로 번갈아 실행하고, 같은 블록끼리 비교(쌍대 비교)해 시간에 따른 VM 상태 변화를 상쇄한다. 스크립트가 측정기 서비스를 직접 껐다 켠다(root 필요). | `.venv/bin/python lab/experiments.py e5b --reps 30` |
+| E7 | CodeGuard 실서비스 조건 재현. strace를 PID 1로 두고(root 시작 → `-u codeguard`, 파일 관련 시스템 호출 추적) 하네스 기본 조건과 섞어 실행한다. 실행 시간 오차·경계 판정·Task 수 분포를 두 조건에서 비교한다. | `.venv/bin/python lab/experiments.py e7 --reps 30` |
+
+먼저 `.venv/bin/python lab/experiments.py smoke-strace` 로 strace 조건이 동작하는지 확인한다.
+분석 결과의 비율(오판정률, 포착률)에는 Wilson 95% 신뢰구간이 함께 표시된다.
