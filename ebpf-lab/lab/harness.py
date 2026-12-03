@@ -69,6 +69,7 @@ class RunConfig:
     gate_delay_ms: int = 0            # 시작 파일 생성 전 일부러 기다리는 시간 (준비 지연 모의)
     timeout_s: float = 60.0
     tracer: str = "none"              # "strace"면 CodeGuard 실서비스처럼 strace를 PID 1로 둔다
+    cpu_stat: bool = False            # True면 cpu.stat 기반 CPU 시간도 기록한다 (E8, lab/exp_cpu.py)
 
 
 class _Poller(threading.Thread):
@@ -132,6 +133,18 @@ def _container_command(cfg: RunConfig) -> tuple[list[str], dict]:
         return ["sh", "-c", script], {"user": "0:0", "cap_drop": ["ALL"],
                                       "cap_add": TRACER_CAP_ADD}
     raise ValueError(f"unknown tracer: {cfg.tracer}")
+
+
+def _read_keyed_value(path: Path, key: str) -> int | None:
+    """cpu.stat처럼 '이름 값' 줄로 된 cgroup 파일에서 값 하나를 읽는다. 실패하면 None."""
+    try:
+        for line in path.read_text().splitlines():
+            name, _, value = line.partition(" ")
+            if name == key:
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _parse_key_values(text: str, sep: str) -> dict[str, str]:
@@ -202,6 +215,9 @@ def run_once(cfg: RunConfig, client: docker.DockerClient | None = None,
 
         if cfg.gate_delay_ms:
             time.sleep(cfg.gate_delay_ms / 1000)
+        if cfg.cpu_stat:
+            # 시작 파일을 만들기 직전까지 컨테이너가 쓴 CPU 시간 (런타임 초기화·lab-init·대기 중인 Root Task)
+            row["cpu_usage_at_release_usec"] = _read_keyed_value(cg_path / "cpu.stat", "usage_usec")
         t_release = time.monotonic_ns()
         (gate / "start.ready").touch()
 
@@ -261,6 +277,17 @@ def run_once(cfg: RunConfig, client: docker.DockerClient | None = None,
                 row[key] = int(value)
         # lab-init은 6개 값을 기록한다. 6개 미만이면 분석에서 이 실행을 걸러 낼 수 있게 남긴다.
         row["result_lines"] = len(result_values)
+
+        # ---- cpu.stat 기반 CPU 시간 (E8) ----
+        #   cpu_container_ms : 컨테이너 cgroup이 쓴 CPU 시간 전체 (lab-init이 자손 회수 후 읽은 usage_usec)
+        #   cpu_gate_ms      : 위 값 - 시작 파일 생성 직전 값 (컨테이너 준비 단계의 CPU 사용을 뺀 값)
+        if cfg.cpu_stat:
+            total = row.get("cg_cpu_usage_usec")
+            if total is not None and total >= 0:
+                row["cpu_container_ms"] = total / 1000
+                base = row.get("cpu_usage_at_release_usec")
+                if base is not None and 0 <= base <= total:
+                    row["cpu_gate_ms"] = (total - base) / 1000
         return row
     finally:
         for poller in pollers.values():

@@ -103,3 +103,31 @@ sudo systemctl start codeguard-task-tracker
 
 먼저 `.venv/bin/python lab/experiments.py smoke-strace` 로 strace 조건이 동작하는지 확인한다.
 분석 결과의 비율(오판정률, 포착률)에는 Wilson 95% 신뢰구간이 함께 표시된다.
+
+## CPU 시간 비교 실험 E8 (12/3 추가)
+
+cgroup `cpu.stat`의 `usage_usec`(사용자+커널 CPU 시간)로 잰 값을 기존 실행 시간 측정 방식과 함께 기록한다.
+
+| 값 | 뜻 |
+|---|---|
+| `cpu_container_ms` | 컨테이너 cgroup이 쓴 CPU 시간 전체 (lab-init이 자손 회수 후 읽은 값) |
+| `cpu_gate_ms` | 위 값 − 시작 파일 생성 직전에 호스트가 읽은 값 (`cpu_usage_at_release_usec`). 컨테이너 준비 단계의 CPU 사용을 뺀 값 |
+
+| 구성 | 워크로드 | 기대 wall / 기대 CPU |
+|---|---|---|
+| accuracy | `busy T` | T / T |
+| accuracy | `sleeper T` | T / 0 |
+| accuracy | `busythreads 2 T` (CPU 1개) | 2T / 2T |
+| accuracy | `busythreads 2 T` (CPU 2개) | T / 2T |
+| boundary | `busy` 900~1100 ms, 제한 1000 ms | wall 기준 판정과 CPU 기준 판정 비교 |
+
+`busythreads.c`는 스레드마다 자기 CPU 시간(`CLOCK_THREAD_CPUTIME_ID`)이 목표에 도달할 때까지 계산한다. 그래서 CPU 할당량과 관계없이 총 CPU 시간이 N × T로 고정된다.
+하네스의 `RunConfig(cpu_stat=True)`일 때만 값을 기록하므로 E1~E7의 동작은 바뀌지 않는다.
+
+```bash
+docker build -f container/Dockerfile -t codeguard-lab:dev .   # busythreads 추가 후 한 번
+.venv/bin/python lab/exp_cpu.py smoke
+.venv/bin/python lab/exp_cpu.py run --reps 3     # 동작 확인
+.venv/bin/python lab/exp_cpu.py run --reps 30    # 본 실험 390회
+.venv/bin/python lab/exp_cpu.py analyze results/e8_*.csv
+```
